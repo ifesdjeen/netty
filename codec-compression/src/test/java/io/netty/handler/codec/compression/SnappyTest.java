@@ -152,6 +152,51 @@ public class SnappyTest {
     }
 
     @Test
+    public void testDecodeLiteralLargerThanOutputLimit() {
+        final ByteBuf in = Unpooled.buffer();
+        in.writeByte(62 << 2); // literal tag + 3 byte length
+        in.writeMediumLE(1 << 17); // length without data
+        final ByteBuf out = Unpooled.buffer(0, 1 << 16);
+        try {
+            final byte tag = in.readByte();
+            assertThrows(DecompressionException.class, new Executable() {
+                @Override
+                public void execute() {
+                    Snappy.decodeLiteral(tag, in, out);
+                }
+            });
+        } finally {
+            in.release();
+            out.release();
+        }
+    }
+
+    @Test
+    public void testDecodeCopyLargerThanOutputLimit() {
+        byte[][] copyStreams = {
+            new byte[] { 0x04, 0x03 << 2, 'n', 'e', 't', 't', 0x01, 0x04 },
+            new byte[] { 0x04, 0x03 << 2, 'n', 'e', 't', 't', 0x03 << 2 | 0x02, 0x04, 0x00 },
+            new byte[] { 0x04, 0x03 << 2, 'n', 'e', 't', 't', 0x03 << 2 | 0x03, 0x04, 0x00, 0x00, 0x00 }
+        };
+        for (byte[] encoded : copyStreams) {
+            final ByteBuf in = Unpooled.wrappedBuffer(encoded);
+            final ByteBuf out = Unpooled.buffer(4, 5);
+            try {
+                assertThrows(DecompressionException.class, new Executable() {
+                    @Override
+                    public void execute() {
+                        snappy.decode(in, out);
+                    }
+                });
+            } finally {
+                in.release();
+                out.release();
+                snappy.reset();
+            }
+        }
+    }
+
+    @Test
     public void testDecodeCopyWithOffsetBeforeChunk() {
         final ByteBuf in = Unpooled.wrappedBuffer(new byte[] {
             0x0a, // preamble length

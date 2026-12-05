@@ -67,6 +67,7 @@ public final class Snappy {
     private State state = State.READING_PREAMBLE;
     private byte tag;
     private int written;
+    private int literalRemaining;
 
     private enum State {
         READING_PREAMBLE,
@@ -79,6 +80,7 @@ public final class Snappy {
         state = State.READING_PREAMBLE;
         tag = 0;
         written = 0;
+        literalRemaining = 0;
     }
 
     public void encode(final ByteBuf in, final ByteBuf out, final int length) {
@@ -366,13 +368,20 @@ public final class Snappy {
                 }
                 break;
             case READING_LITERAL:
-                int literalWritten = decodeLiteral(tag, in, out);
-                if (literalWritten != NOT_ENOUGH_INPUT) {
+                if (literalRemaining == 0) {
+                    int literalLength = readLiteralLength(tag, in, out);
+                    if (literalLength == NOT_ENOUGH_INPUT) {
+                        // Need to wait for more data
+                        return;
+                    }
+                    literalRemaining = literalLength;
+                }
+                int literalWritten = Math.min(literalRemaining, in.readableBytes());
+                out.writeBytes(in, literalWritten);
+                written += literalWritten;
+                literalRemaining -= literalWritten;
+                if (literalRemaining == 0) {
                     state = State.READING_TAG;
-                    written += literalWritten;
-                } else {
-                    // Need to wait for more data
-                    return;
                 }
                 break;
             case READING_COPY:
@@ -419,10 +428,10 @@ public final class Snappy {
      * read).
      *
      * @param in The input buffer to read the preamble from
-     * @return The calculated length based on the input buffer, or 0 if
-     *   no preamble is able to be calculated
+     * @return The calculated length, or {@link #PREAMBLE_NOT_FULL} if incomplete
      */
     private static int readPreamble(ByteBuf in) {
+        int readerIndex = in.readerIndex();
         int length = 0;
         int byteIndex = 0;
         while (in.isReadable()) {
@@ -437,7 +446,12 @@ public final class Snappy {
             }
         }
 
-        return 0;
+        in.readerIndex(readerIndex);
+        return PREAMBLE_NOT_FULL;
+    }
+
+    boolean isElementPending() {
+        return state == State.READING_LITERAL || state == State.READING_COPY;
     }
 
     /**
@@ -446,8 +460,7 @@ public final class Snappy {
      * read).
      *
      * @param in The input buffer to get the preamble from
-     * @return The calculated length based on the input buffer, or 0 if
-     *   no preamble is able to be calculated
+     * @return The calculated length, {@link #PREAMBLE_NOT_FULL} if incomplete, or 0 if not reading the preamble
      */
     int getPreamble(ByteBuf in) {
         if (state == State.READING_PREAMBLE) {
@@ -461,21 +474,9 @@ public final class Snappy {
         return 0;
     }
 
-    /**
-     * Reads a literal from the input buffer directly to the output buffer.
-     * A "literal" is an uncompressed segment of data stored directly in the
-     * byte stream.
-     *
-     * @param tag The tag that identified this segment as a literal is also
-     *            used to encode part of the length of the data
-     * @param in The input buffer to read the literal from
-     * @param out The output buffer to write the literal to
-     * @return The number of bytes appended to the output buffer, or -1 to indicate "try again later"
-     */
-    static int decodeLiteral(byte tag, ByteBuf in, ByteBuf out) {
-        in.markReaderIndex();
+    private static int readLiteralLength(byte tag, ByteBuf in, ByteBuf out) {
         int length;
-        switch(tag >> 2 & 0x3F) {
+        switch (tag >> 2 & 0x3F) {
         case 60:
             if (!in.isReadable()) {
                 return NOT_ENOUGH_INPUT;
@@ -510,6 +511,29 @@ public final class Snappy {
         }
         length += 1;
 
+        if (length > out.maxWritableBytes()) {
+            throw new DecompressionException("Literal length exceeds the output limit: " + length);
+        }
+        return length;
+    }
+
+    /**
+     * Reads a literal from the input buffer directly to the output buffer.
+     * A "literal" is an uncompressed segment of data stored directly in the
+     * byte stream.
+     *
+     * @param tag The tag that identified this segment as a literal is also
+     *            used to encode part of the length of the data
+     * @param in The input buffer to read the literal from
+     * @param out The output buffer to write the literal to
+     * @return The number of bytes appended to the output buffer, or -1 to indicate "try again later"
+     */
+    static int decodeLiteral(byte tag, ByteBuf in, ByteBuf out) {
+        in.markReaderIndex();
+        int length = readLiteralLength(tag, in, out);
+        if (length == NOT_ENOUGH_INPUT) {
+            return NOT_ENOUGH_INPUT;
+        }
         if (in.readableBytes() < length) {
             in.resetReaderIndex();
             return NOT_ENOUGH_INPUT;
@@ -542,6 +566,7 @@ public final class Snappy {
         int offset = (tag & 0x0e0) << 8 >> 5 | in.readUnsignedByte();
 
         validateOffset(offset, writtenSoFar);
+        ensureCopyWritable(length, out);
 
         out.markReaderIndex();
         if (offset < length) {
@@ -586,6 +611,7 @@ public final class Snappy {
         int offset = in.readUnsignedShortLE();
 
         validateOffset(offset, writtenSoFar);
+        ensureCopyWritable(length, out);
 
         out.markReaderIndex();
         if (offset < length) {
@@ -630,6 +656,7 @@ public final class Snappy {
         int offset = in.readIntLE();
 
         validateOffset(offset, writtenSoFar);
+        ensureCopyWritable(length, out);
 
         out.markReaderIndex();
         if (offset < length) {
@@ -649,6 +676,13 @@ public final class Snappy {
         out.resetReaderIndex();
 
         return length;
+    }
+
+    private static void ensureCopyWritable(int length, ByteBuf out) {
+        if (length > out.maxWritableBytes()) {
+            throw new DecompressionException("Copy length exceeds the output limit: " + length);
+        }
+        out.ensureWritable(length);
     }
 
     /**

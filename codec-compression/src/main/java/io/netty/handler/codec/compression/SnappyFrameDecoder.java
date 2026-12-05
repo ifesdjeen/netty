@@ -63,6 +63,10 @@ public class SnappyFrameDecoder extends ByteToMessageDecoder {
     private boolean corrupted;
     private int numBytesToSkip;
 
+    private ByteBuf uncompressed;
+    private int compressedRemaining;
+    private int checksum;
+
     /**
      * Creates a new snappy-framed decoder with validation of checksums
      * turned OFF. To turn checksum validation on, please use the alternate
@@ -103,6 +107,14 @@ public class SnappyFrameDecoder extends ByteToMessageDecoder {
         }
 
         try {
+            if (uncompressed != null) {
+                ByteBuf decoded = decodeCompressed(in);
+                if (decoded != null) {
+                    out.add(decoded);
+                }
+                return;
+            }
+
             int idx = in.readerIndex();
             final int inSize = in.readableBytes();
             if (inSize < 4) {
@@ -199,47 +211,78 @@ public class SnappyFrameDecoder extends ByteToMessageDecoder {
                                 chunkLength);
                     }
 
-                    if (inSize < 4 + chunkLength) {
+                    // Wait for checksum (4) and preamble (up to 4), or end of chunk.
+                    if (inSize < 4 + Math.min(chunkLength, 8)) {
                         return;
                     }
 
                     in.skipBytes(4);
-                    int checksum = in.readIntLE();
+                    checksum = in.readIntLE();
+                    compressedRemaining = chunkLength - 4;
 
-                    int uncompressedSize = snappy.getPreamble(in);
+                    int uncompressedSize = snappy.getPreamble(
+                            in.slice(in.readerIndex(), Math.min(compressedRemaining, in.readableBytes())));
+                    if (uncompressedSize < 0) {
+                        throw new DecompressionException("Received COMPRESSED_DATA that ends in a truncated preamble");
+                    }
                     if (uncompressedSize > MAX_DECOMPRESSED_DATA_SIZE) {
                         throw new DecompressionException("Received COMPRESSED_DATA that contains" +
                                 " uncompressed data that exceeds " + MAX_DECOMPRESSED_DATA_SIZE + " bytes");
                     }
 
-                    ByteBuf uncompressed = ctx.alloc().buffer(uncompressedSize, MAX_DECOMPRESSED_DATA_SIZE);
-                    try {
-                        if (validateChecksums) {
-                            int oldWriterIndex = in.writerIndex();
-                            try {
-                                in.writerIndex(in.readerIndex() + chunkLength - 4);
-                                snappy.decode(in, uncompressed);
-                            } finally {
-                                in.writerIndex(oldWriterIndex);
-                            }
-                            validateChecksum(checksum, uncompressed, 0, uncompressed.writerIndex());
-                        } else {
-                            snappy.decode(in.readSlice(chunkLength - 4), uncompressed);
-                        }
-                        out.add(uncompressed);
-                        uncompressed = null;
-                    } finally {
-                        if (uncompressed != null) {
-                            uncompressed.release();
-                        }
+                    uncompressed = ctx.alloc().buffer(uncompressedSize, MAX_DECOMPRESSED_DATA_SIZE);
+                    ByteBuf decoded = decodeCompressed(in);
+                    if (uncompressedSize == 0 && decoded == null) {
+                        throw new DecompressionException(
+                                "Received COMPRESSED_DATA with trailing bytes after empty preamble");
                     }
-                    snappy.reset();
+                    if (decoded != null) {
+                        out.add(decoded);
+                    }
                     break;
             }
         } catch (Exception e) {
             corrupted = true;
+            releaseUncompressed();
             throw e;
         }
+    }
+
+    @Override
+    protected void handlerRemoved0(ChannelHandlerContext ctx) throws Exception {
+        try {
+            releaseUncompressed();
+        } finally {
+            super.handlerRemoved0(ctx);
+        }
+    }
+
+    private void releaseUncompressed() {
+        if (uncompressed != null) {
+            uncompressed.release();
+            uncompressed = null;
+        }
+    }
+
+    private ByteBuf decodeCompressed(ByteBuf in) {
+        int length = Math.min(compressedRemaining, in.readableBytes());
+        ByteBuf compressed = in.slice(in.readerIndex(), length);
+        snappy.decode(compressed, uncompressed);
+        in.skipBytes(compressed.readerIndex());
+        if (length == compressedRemaining && (compressed.isReadable() || snappy.isElementPending())) {
+            throw new DecompressionException("Received COMPRESSED_DATA that ends in a truncated element");
+        }
+        compressedRemaining -= compressed.readerIndex();
+        if (compressedRemaining != 0) {
+            return null;
+        }
+        if (validateChecksums) {
+            validateChecksum(checksum, uncompressed, 0, uncompressed.writerIndex());
+        }
+        snappy.reset();
+        ByteBuf decoded = uncompressed;
+        uncompressed = null;
+        return decoded;
     }
 
     private static void checkByte(byte actual, byte expect) {
